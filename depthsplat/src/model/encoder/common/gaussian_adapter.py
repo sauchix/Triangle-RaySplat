@@ -100,6 +100,7 @@ class TriangleAdapter(nn.Module):
         point_cloud: Float[Tensor, "*#batch 3"] | None = None,
         input_images: Tensor | None = None,
     ) -> Triangles:
+        
         h, w = image_shape
         sh = raw_gaussians
         sh = rearrange(sh, "... (xyz d_sh) -> ... xyz d_sh", xyz=3)
@@ -115,13 +116,12 @@ class TriangleAdapter(nn.Module):
         c2w_rotations = extrinsics[..., :3, :3]
         harmonics = rotate_sh(sh, c2w_rotations[..., None, :, :])
 
-        # New Build triangle face connectivity from the pixel grid
-        # Faces will be built after the encoder flattens the vertices.
-        # For now, return a placeholder — the encoder will call build_faces() 
-        # after flattening vertices to [B, V*H*W, 3].
+        num_views = vertices.shape[1]
+        faces = self.get_faces(h, w, num_views, vertices.device)
+
         return Triangles(
             vertices=vertices,
-            faces=None,  # built after flattening in the encoder
+            faces=faces,  # built after flattening in the encoder
             harmonics=harmonics,
             opacities=opacities,
         )

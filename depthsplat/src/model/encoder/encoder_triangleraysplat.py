@@ -303,14 +303,13 @@ class EncoderTriangleRaySplat(Encoder[EncoderTriangleRaySplatCfg]):
                 depths, "b v (h w) srf s -> b v h w srf s", h=h, w=w
             )
             
-        faces = self.triangle_adapter.get_faces(h, w, v, device)
 
         triangles = Triangles(
             vertices=rearrange(
                 triangles.vertices,
                 "b v r srf spp xyz -> b (v r srf spp) xyz",
             ),
-            faces=faces,
+            faces=triangles.faces,
             harmonics=rearrange(
                 triangles.harmonics,
                 "b v r srf spp c d_sh -> b (v r srf spp) c d_sh",
