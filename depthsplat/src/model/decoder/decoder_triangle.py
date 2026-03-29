@@ -29,7 +29,7 @@ class DecoderTriangleCfg:
     sigma: float = 10.0  # window function sharpness — higher = harder edges
  
  
-def eval_sh_dc(harmonics: Float[Tensor, "num_verts 3 d_sh"]) -> Float[Tensor, "num_verts 3"]:
+def eval_sh_dc(harmonics: Float[Tensor, "batch num_verts 3 d_sh"]) -> Float[Tensor, "batch num_verts 3"]:
     """Evaluate spherical harmonics using only the DC (degree 0) component.
     Full SH evaluation will be in the CUDA version.
     """
