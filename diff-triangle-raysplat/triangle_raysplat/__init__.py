@@ -23,7 +23,7 @@ import torch
 from torch.autograd import Function
 
 try:
-    from diff_triangle_raysplat import _C
+    from triangle_raysplat import _C
 except ImportError:
     print("WARNING: diff_triangle_raysplat CUDA extension not compiled.")
     print("Run: cd diff-triangle-raysplat && pip install -e .")

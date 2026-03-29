@@ -7,7 +7,7 @@ setup(
     packages=["triangle_raysplat"],
     ext_modules=[
         CUDAExtension(
-            name="diff_triangle_raysplat._C",
+            name="triangle_raysplat._C",
             sources=[
                 "raysplat_triangles.cu",
                 "cuda_raysplat/forward.cu",
