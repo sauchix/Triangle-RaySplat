@@ -708,7 +708,7 @@ class ModelWrapper(LightningModule):
                 caption=batch["scene"],
             )
 
-            if not self.train_cfg.no_log_projections:
+            if not self.train_cfg.no_log_projections and hasattr(gaussians_softmax, 'means'):
                 # Render projections and construct projection image.
                 projections = hcat(
                     *render_projections(
