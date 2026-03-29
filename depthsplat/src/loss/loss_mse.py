@@ -5,7 +5,6 @@ from torch import Tensor
 
 from ..dataset.types import BatchedExample
 from ..model.decoder.decoder import DecoderOutput
-from ..model.types import Gaussians
 from .loss import Loss
 
 
@@ -24,7 +23,7 @@ class LossMse(Loss[LossMseCfg, LossMseCfgWrapper]):
         self,
         prediction: DecoderOutput,
         batch: BatchedExample,
-        gaussians: Gaussians,
+        gaussians,
         global_step: int,
         l1_loss: bool,
         clamp_large_error: float,

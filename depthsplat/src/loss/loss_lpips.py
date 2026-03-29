@@ -9,7 +9,6 @@ from torch import Tensor
 from ..dataset.types import BatchedExample
 from ..misc.nn_module_tools import convert_to_buffer
 from ..model.decoder.decoder import DecoderOutput
-from ..model.types import Gaussians
 from .loss import Loss
 
 
@@ -37,7 +36,7 @@ class LossLpips(Loss[LossLpipsCfg, LossLpipsCfgWrapper]):
         self,
         prediction: DecoderOutput,
         batch: BatchedExample,
-        gaussians: Gaussians,
+        gaussians,
         global_step: int,
         valid_depth_mask: Tensor | None
     ) -> Float[Tensor, ""]:
