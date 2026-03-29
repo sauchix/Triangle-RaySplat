@@ -1,15 +1,17 @@
-from typing import Optional
-
+from typing import Optional, Union
 from .encoder import Encoder
 from .encoder_depthsplat import EncoderDepthSplat, EncoderDepthSplatCfg
+from .encoder_triangleraysplat import EncoderTriangleRaySplat, EncoderTriangleRaySplatCfg
 from .visualization.encoder_visualizer import EncoderVisualizer
 from .visualization.encoder_visualizer_depthsplat import EncoderVisualizerDepthSplat
 
+
 ENCODERS = {
     "depthsplat": (EncoderDepthSplat, EncoderVisualizerDepthSplat),
+    "triangleraysplat": (EncoderTriangleRaySplat, None),  # no custom visualizer yet
 }
 
-EncoderCfg = EncoderDepthSplatCfg
+EncoderCfg = Union[EncoderDepthSplatCfg, EncoderTriangleRaySplatCfg]
 
 
 def get_encoder(cfg: EncoderCfg) -> tuple[Encoder, Optional[EncoderVisualizer]]:

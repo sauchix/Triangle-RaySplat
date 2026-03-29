@@ -1,0 +1,2 @@
+name: triangle       # matches DECODERS dict key in __init__.py
+sigma: 10000.0       # window function sharpness (from your sigma sweep)

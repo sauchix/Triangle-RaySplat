@@ -164,16 +164,16 @@ class ModelWrapper(LightningModule):
 
         if isinstance(gaussians, dict):
             pred_depths = gaussians["depths"]
-            gaussians = gaussians["gaussians"]
+            gaussians = gaussians.get("gaussians", gaussians.get("triangles"))
 
         supervise_intermediate_depth = False
 
-        if gaussians.means.size(0) != batch["target"]["extrinsics"].size(0):
+        primitives_batch = gaussians.means.size(0) if hasattr(gaussians, 'means') else gaussians.vertices.size(0)
+        if primitives_batch != batch["target"]["extrinsics"].size(0):       
             supervise_intermediate_depth = True
-            assert gaussians.means.size(0) % batch["target"]["extrinsics"].size(0) == 0
-            num_depths = gaussians.means.size(0) // batch["target"]["extrinsics"].size(
-                0
-            )
+            assert primitives_batch % batch["target"]["extrinsics"].size(0) == 0
+            num_depths = primitives_batch // batch["target"]["extrinsics"].size(0)
+            
             # add loss to intermediate depth predictions
             target_extrinsics = torch.cat(
                 [batch["target"]["extrinsics"]] * num_depths, dim=0
@@ -395,7 +395,7 @@ class ModelWrapper(LightningModule):
                 pred_depths = gaussians["depths"]
                 if "depth" in batch["context"]:
                     depth_gt = batch["context"]["depth"]
-                gaussians = gaussians["gaussians"]
+                gaussians = gaussians.get("gaussians", gaussians.get("triangles"))
 
         # save gaussians
         if self.test_cfg.save_gaussian:
@@ -631,7 +631,7 @@ class ModelWrapper(LightningModule):
             pred_depths = gaussians_softmax["depths"]
             if "depth" in batch["context"]:
                 depth_gt = batch["context"]["depth"]  # [B, V, H, W]
-            gaussians_softmax = gaussians_softmax["gaussians"]
+            gaussians_softmax = gaussians_softmax.get("gaussians", gaussians_softmax.get("triangles"))
 
         if not self.train_cfg.forward_depth_only:
             output_softmax = self.decoder.forward(
@@ -837,7 +837,7 @@ class ModelWrapper(LightningModule):
                     pred_depths = gaussians_probabilistic["depths"]
                     if "depth" in batch["context"]:
                         depth_gt = batch["context"]["depth"]
-                    gaussians_probabilistic = gaussians_probabilistic["gaussians"]
+                    gaussians_probabilistic = gaussians_probabilistic.get("gaussians", gaussians_probabilistic.get("triangles"))
 
             if not self.train_cfg.forward_depth_only:
                 with self.benchmarker.time("decoder", num_calls=v):
@@ -1012,7 +1012,7 @@ class ModelWrapper(LightningModule):
         # gaussians_det = self.encoder(batch["context"], self.global_step, True)
 
         if isinstance(gaussians_prob, dict):
-            gaussians_prob = gaussians_prob["gaussians"]
+            gaussians_prob = gaussians_prob.get("gaussians", gaussians_prob.get("triangles"))
 
         t = torch.linspace(0, 1, num_frames, dtype=torch.float32, device=self.device)
         if smooth:
