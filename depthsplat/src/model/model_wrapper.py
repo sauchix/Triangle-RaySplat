@@ -736,7 +736,7 @@ class ModelWrapper(LightningModule):
                     self.logger.log_image(k, [prep_image(image)], step=self.global_step)
 
             # Run video validation step.
-            if not self.train_cfg.no_viz_video:
+            if not self.train_cfg.no_viz_video and hasattr(gaussians_softmax, 'means'):
                 self.render_video_interpolation(batch)
                 self.render_video_wobble(batch)
                 if self.train_cfg.extended_visualization:
