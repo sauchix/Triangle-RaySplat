@@ -22,8 +22,14 @@ Usage:
 import torch
 from torch.autograd import Function
 
+
+# _C is the complied CUDA binary. When we run pip install -e. the setup.py
+# complies all the .cu files into a single shared library file called 
+# _C.cpython-312-x86_64-linux-gnu.so This file lives inside triangle_raysplat/ folder
+# Loads the compiled binary into Python. After this import, you can call the C++ function
+# registered in raysplat_triangles.cu
 try:
-    from triangle_raysplat import _C
+    from triangle_raysplat import _C       
 except ImportError:
     print("WARNING: diff_triangle_raysplat CUDA extension not compiled.")
     print("Run: cd diff-triangle-raysplat && pip install -e .")
@@ -43,14 +49,15 @@ class _RaysplatTriangles(Function):
         )
 
         # Save for backward
-        ctx.save_for_backward(
-            vertices, faces, harmonics, opacities,
+        ctx.save_for_backward(      # ctx short for context, a storage bag that carries data from forward to backward
+            vertices, faces, harmonics, opacities,      # saving tensors
             viewmatrix, inv_viewmatrix, intrinsics, bg_color, color
         )
-        ctx.sigma = sigma
+        ctx.sigma = sigma       # Save non-tensors
         ctx.image_height = image_height
         ctx.image_width = image_width
 
+        # radii is the screen-space radius (in pixels) of each triangle's bounding box
         return color, radii
 
     @staticmethod

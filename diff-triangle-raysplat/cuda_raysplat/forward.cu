@@ -136,44 +136,13 @@ __global__ void preprocessTrianglesCUDA(
     tile_max_x = min(grid_x, tile_max_x);
     tile_max_y = min(grid_y, tile_max_y);
 
+    // Same pattern as 2DGS preprocess CUDA - Project to screen, compute bounding box, find tile overlaps
     tile_rects[idx] = {tile_min_x, tile_min_y, tile_max_x, tile_max_y};
     tiles_touched[idx] = (tile_max_y - tile_min_y) * (tile_max_x - tile_min_x);
     radii[idx] = (int)ceilf(fmaxf(max_x - min_x, max_y - min_y) / 2.0f);
 }
 
 
-/**
- * Duplicate triangles into per-tile lists with (tile_id | depth) keys for sorting.
- * Same pattern as 3DGS duplicateWithKeys.
- */
-__global__ void duplicateWithKeysCUDA(
-    int num_triangles,
-    const float* __restrict__ depths,
-    const int* __restrict__ offsets,          // prefix sum of tiles_touched
-    const int4* __restrict__ tile_rects,
-    uint64_t* __restrict__ triangle_keys_unsorted,
-    uint32_t* __restrict__ triangle_values_unsorted,
-    int grid_x
-)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_triangles) return;
-
-    int4 rect = tile_rects[idx];
-    if (rect.z <= rect.x || rect.w <= rect.y) return;
-
-    int off = (idx == 0) ? 0 : offsets[idx - 1];
-    uint32_t depth_bits = *((uint32_t*)&depths[idx]);
-
-    for (int ty = rect.y; ty < rect.w; ty++) {
-        for (int tx = rect.x; tx < rect.z; tx++) {
-            uint64_t tile_id = (uint64_t)(ty * grid_x + tx);
-            triangle_keys_unsorted[off] = (tile_id << 32) | (uint64_t)depth_bits;
-            triangle_values_unsorted[off] = (uint32_t)idx;
-            off++;
-        }
-    }
-}
 
 
 /**
