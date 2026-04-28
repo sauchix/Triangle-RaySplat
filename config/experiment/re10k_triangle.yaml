@@ -3,7 +3,7 @@
 defaults:
   - override /dataset: re10k
   - override /model/encoder: triangleraysplat
-  - override /model/decoder: triangle
+  - override /model/decoder: triangle_cuda
   - override /loss: [mse, lpips]
 
 wandb:

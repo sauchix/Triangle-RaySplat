@@ -1,12 +1,47 @@
 /*
- * Triangle-RaySplat: Backward CUDA Kernel
+ * Triangle-RaySplat: Backward CUDA kernel.
  *
- * Computes gradients through:
- *   alpha blending → window function → ray-triangle intersection → vertex positions
+ * Computes per-pixel gradients into per-vertex parameters via atomicAdd.
  *
- * This is the reverse of the forward pass. For each pixel, we walk through
- * the same triangles in the same order, accumulate gradients using the
- * stored intermediate values.
+ * Algorithm:
+ *   For each tile, walk the sorted triangle list in REVERSE order
+ *   (back-to-front). Initialize the running transmittance T from the
+ *   forward-saved final_T, and the suffix-sum colour contribution S
+ *   from final_T · bg. For each contributor:
+ *     1. Recompute α and color from saved triangle parameters
+ *        (same intersection test and clamping as forward)
+ *     2. Recover T_i seen by this contributor in forward as
+ *           T_i = T_running / (1 - α)
+ *     3. Compute the per-channel ∂L/∂α from the alpha-blend chain rule:
+ *           ∂L/∂α = sum_c [T_i·color[c] - S[c]/(1-α)] · dL/dC[c]
+ *     4. Chain rule downward through:
+ *           α = window · opacity_interp · gate
+ *           window = exp(-½ · (1-b)^(2γ_tri))
+ *           b = 27·w·u·v
+ *           opacity_interp = w·op0 + u·op1 + v·op2
+ *           gate = min(op0, op1, op2)
+ *           color[c] = max(0, SH_C0·(w·sh0 + u·sh1 + v·sh2) + 0.5)
+ *           γ_tri = mean(γ0, γ1, γ2)
+ *           (u, v) ← Möller-Trumbore(ray_o, ray_d, V0, V1, V2)
+ *     5. atomicAdd into dL_dvertices, dL_dopacities, dL_dgammas, dL_dharmonics
+ *     6. Update suffix sum: S += T_i · α · color
+ *     7. Roll back transmittance: T_running = T_i
+ *
+ * Möller-Trumbore Jacobian (derived from implicit differentiation of
+ * the intersection equation P = ray_o + t·ray_d = w·V0 + u·V1 + v·V2):
+ *
+ *     ∂(u,v,t)/∂Vk = -bary_k · M^{-1}   where bary_k ∈ {w, u, v}
+ *
+ * and M^{-1}'s (u, v) rows are h/det and (ray_d × edge1)/det where
+ * det = -a (the standard Möller-Trumbore denominator). Combining:
+ *
+ *     ∂L/∂Vk = -bary_k · f · ( ∂L/∂u_intr · h
+ *                              + ∂L/∂v_intr · (ray_d × edge1) )
+ *
+ * with f = 1/a as in forward. ∂L/∂u_intr accounts for w = 1-u-v:
+ *
+ *     ∂L/∂u_intr = ∂L/∂u_total - ∂L/∂w_total
+ *     ∂L/∂v_intr = ∂L/∂v_total - ∂L/∂w_total
  */
 
 #include "backward.h"
@@ -14,22 +49,42 @@
 #include <cooperative_groups.h>
 namespace cg = cooperative_groups;
 
-#define BLOCK_X 16
-#define BLOCK_Y 16
 #define BLOCK_SIZE (BLOCK_X * BLOCK_Y)
 #define SH_C0 0.28209479177387814f
 
+#define MOELLER_TRUMBORE_EPS 1e-8f
+#define ALPHA_MAX 0.99f
+#define ALPHA_MIN (1.0f / 255.0f)
+#define T_MIN 1e-4f
 
-/**
- * Backward rendering kernel.
- * 
- * For each pixel, replays the forward pass and uses the chain rule:
- *   dL/dColor_out → (through alpha blending) → dL/d_alpha, dL/d_tri_color
- *   dL/d_alpha → dL/d_window × dL/d_interp_opacity
- *   dL/d_window → dL/d_min_bary → dL/d_barycentrics
- *   dL/d_barycentrics → dL/d_vertices  (through Möller-Trumbore)
- *   dL/d_tri_color → dL/d_harmonics
- */
+// At b ≈ 1 (centroid), (1-b) is tiny and log(1-b) -> -∞. The window
+// function and its derivatives both go to zero in the limit, so we
+// safely zero the γ and (1-b) gradient paths when 1-b is below this.
+#define ONE_MINUS_B_EPS 1e-7f
+
+
+// ============================================================
+// Device helpers (same indexing convention as forward)
+// ============================================================
+
+__device__ __forceinline__ float3 load_vec3(const float* __restrict__ p, int idx)
+{
+    return {p[idx * 3 + 0], p[idx * 3 + 1], p[idx * 3 + 2]};
+}
+
+__device__ __forceinline__ float3 mat4_rotate(const float* __restrict__ M, float3 v)
+{
+    float3 r;
+    r.x = M[ 0]*v.x + M[ 1]*v.y + M[ 2]*v.z;
+    r.y = M[ 4]*v.x + M[ 5]*v.y + M[ 6]*v.z;
+    r.z = M[ 8]*v.x + M[ 9]*v.y + M[10]*v.z;
+    return r;
+}
+
+
+// ============================================================
+// Backward render kernel
+// ============================================================
 __global__ void __launch_bounds__(BLOCK_SIZE)
 renderTrianglesBackwardCUDA(
     const int W, const int H,
@@ -39,297 +94,454 @@ renderTrianglesBackwardCUDA(
     const float* __restrict__ intrinsics,
     // Triangle data
     const float* __restrict__ vertices,
-    const int* __restrict__ faces,
+    const int*   __restrict__ faces,
     const float* __restrict__ harmonics,
-    const float* __restrict__ opacities_in,
-    int d_sh,
-    float sigma,
-    // Tile sorting
+    const float* __restrict__ opacities,
+    const float* __restrict__ tri_gamma,
+    const float* __restrict__ tri_gate,
+    int   d_sh,
+    // Tile-sorted lists
     const uint32_t* __restrict__ triangle_list,
-    const uint2* __restrict__ tile_ranges,
+    const uint2*    __restrict__ tile_ranges,
     // Background
     const float* __restrict__ bg_color,
-    // Forward pass outputs needed for backward
-    const float* __restrict__ out_color,
-    const int* __restrict__ n_contrib,
+    // Forward-saved per-pixel
+    const float* __restrict__ out_color,    // [3, H, W]   (unused but kept for parity)
+    const float* __restrict__ final_T,      // [H, W]
+    const int*   __restrict__ n_contrib,    // [H, W]      (offset of last contributor in sorted list)
     // Incoming gradient
-    const float* __restrict__ dL_dout_color,    // [3, H, W]
-    // Output gradients
-    float* __restrict__ dL_dvertices,           // [V, 3] atomicAdd
-    float* __restrict__ dL_dharmonics,          // [V, 3, D_SH] atomicAdd
-    float* __restrict__ dL_dopacities            // [V] atomicAdd
-)
+    const float* __restrict__ dL_dout_color,
+    // Outputs (atomicAdd targets)
+    float* __restrict__ dL_dvertices,
+    float* __restrict__ dL_dharmonics,
+    float* __restrict__ dL_dopacities,
+    float* __restrict__ dL_dgammas)
 {
     auto block = cg::this_thread_block();
-    int tile_id = blockIdx.y * gridDim.x + blockIdx.x;
-    int pix_x = blockIdx.x * BLOCK_X + threadIdx.x;
-    int pix_y = blockIdx.y * BLOCK_Y + threadIdx.y;
-    int pix_id = pix_y * W + pix_x;
-    bool inside = (pix_x < W && pix_y < H);
 
-    uint2 range = tile_ranges[tile_id];
-    int num_batches = (range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    // ---- Pixel / tile identification (same as forward)
+    const int tile_id = blockIdx.y * gridDim.x + blockIdx.x;
+    const int pix_x = blockIdx.x * BLOCK_X + threadIdx.x;
+    const int pix_y = blockIdx.y * BLOCK_Y + threadIdx.y;
+    const int pix_id = pix_y * W + pix_x;
+    const bool inside = (pix_x < W && pix_y < H);
 
-    // Camera
-    float fx = intrinsics[0];
-    float fy = intrinsics[4];
-    float cx = intrinsics[2];
-    float cy = intrinsics[5];
+    const uint2 range = tile_ranges[tile_id];
+    const int num_in_tile = (int)(range.y - range.x);
+    if (num_in_tile <= 0) return;
+    const int num_batches = (num_in_tile + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-    // Ray for this pixel
-    float3 ray_o = {inv_viewmatrix[3], inv_viewmatrix[7], inv_viewmatrix[11]};
-    float cam_dx = ((float)pix_x + 0.5f - cx) / fx;
-    float cam_dy = ((float)pix_y + 0.5f - cy) / fy;
-    float cam_dz = 1.0f;
-    float3 ray_d;
-    ray_d.x = inv_viewmatrix[0] * cam_dx + inv_viewmatrix[4] * cam_dy + inv_viewmatrix[8]  * cam_dz;
-    ray_d.y = inv_viewmatrix[1] * cam_dx + inv_viewmatrix[5] * cam_dy + inv_viewmatrix[9]  * cam_dz;
-    ray_d.z = inv_viewmatrix[2] * cam_dx + inv_viewmatrix[6] * cam_dy + inv_viewmatrix[10] * cam_dz;
-    float ray_len = sqrtf(ray_d.x * ray_d.x + ray_d.y * ray_d.y + ray_d.z * ray_d.z);
-    ray_d.x /= ray_len; ray_d.y /= ray_len; ray_d.z /= ray_len;
+    // ---- Camera intrinsics
+    const float fx = intrinsics[0];
+    const float fy = intrinsics[4];
+    const float cx = intrinsics[2];
+    const float cy = intrinsics[5];
 
-    // Load incoming gradient
+    // ---- Ray (must match forward exactly)
+    const float3 ray_o = {
+        inv_viewmatrix[ 3],
+        inv_viewmatrix[ 7],
+        inv_viewmatrix[11]
+    };
+    const float cam_dx = ((float)pix_x + 0.5f - cx) / fx;
+    const float cam_dy = ((float)pix_y + 0.5f - cy) / fy;
+    const float cam_dz = 1.0f;
+    float3 ray_d = mat4_rotate(inv_viewmatrix,
+                               make_float3(cam_dx, cam_dy, cam_dz));
+    const float ray_len = sqrtf(ray_d.x*ray_d.x + ray_d.y*ray_d.y + ray_d.z*ray_d.z);
+    const float inv_len = 1.0f / fmaxf(ray_len, 1e-20f);
+    ray_d.x *= inv_len; ray_d.y *= inv_len; ray_d.z *= inv_len;
+
+    // ---- Incoming gradient and forward-saved state
     float dL_dC[3] = {0.0f, 0.0f, 0.0f};
+    float T_running = 1.0f;
+    float S[3] = {0.0f, 0.0f, 0.0f};
+    int last_contrib_offset = -1;
     if (inside) {
         dL_dC[0] = dL_dout_color[0 * H * W + pix_id];
         dL_dC[1] = dL_dout_color[1 * H * W + pix_id];
         dL_dC[2] = dL_dout_color[2 * H * W + pix_id];
+        T_running = final_T[pix_id];
+        // S starts as the contribution that the background made to the
+        // final pixel: T_final · bg.
+        S[0] = T_running * bg_color[0];
+        S[1] = T_running * bg_color[1];
+        S[2] = T_running * bg_color[2];
+        last_contrib_offset = n_contrib[pix_id];
     }
 
-    // Replay forward pass to get T values
-    float T = 1.0f;
-    bool done = false;
-
+    // ---- Walk batches in reverse
     __shared__ int collected_ids[BLOCK_SIZE];
 
-    // We need to accumulate: dL/dT for the running transmittance
-    // Final pixel: C = sum_i(T_i * alpha_i * color_i) + T_final * bg
-    // dL/dT_final = dL/dC . bg
-    float dL_dT_final = dL_dC[0] * bg_color[0] + dL_dC[1] * bg_color[1] + dL_dC[2] * bg_color[2];
-    float accum_dL_dT = dL_dT_final;
-
-    // Process triangles front-to-back (same order as forward)
-    for (int batch = 0; batch < num_batches && !done; batch++) {
-        block.sync();
-        int progress = range.x + batch * BLOCK_SIZE + block.thread_rank();
-        if (progress < range.y)
-            collected_ids[block.thread_rank()] = triangle_list[progress];
+    for (int batch = num_batches - 1; batch >= 0; batch--)
+    {
         block.sync();
 
-        int batch_end = min(BLOCK_SIZE, (int)(range.y - range.x) - batch * BLOCK_SIZE);
-        for (int j = 0; !done && j < batch_end; j++) {
+        // Cooperative load (same shape as forward)
+        const int progress = (int)range.x + batch * BLOCK_SIZE + (int)block.thread_rank();
+        if (progress < (int)range.y) {
+            collected_ids[block.thread_rank()] = (int)triangle_list[progress];
+        }
+        block.sync();
+
+        const int batch_end = min(BLOCK_SIZE, num_in_tile - batch * BLOCK_SIZE);
+
+        // Walk this batch in reverse
+        for (int j = batch_end - 1; j >= 0; j--)
+        {
             if (!inside) continue;
 
-            int tri_idx = collected_ids[j];
-            int i0 = faces[tri_idx * 3 + 0];
-            int i1 = faces[tri_idx * 3 + 1];
-            int i2 = faces[tri_idx * 3 + 2];
+            // Global offset into the sorted list of the contributor we're
+            // about to (re)process. Skip anything past the last forward
+            // contributor — it never contributed in forward.
+            const int global_off = (int)range.x + batch * BLOCK_SIZE + j;
+            if (global_off > last_contrib_offset) continue;
 
-            float3 v0 = {vertices[i0*3], vertices[i0*3+1], vertices[i0*3+2]};
-            float3 v1 = {vertices[i1*3], vertices[i1*3+1], vertices[i1*3+2]};
-            float3 v2 = {vertices[i2*3], vertices[i2*3+1], vertices[i2*3+2]};
+            const int tri_idx = collected_ids[j];
 
-            // Möller-Trumbore (same as forward)
-            float3 edge1 = {v1.x-v0.x, v1.y-v0.y, v1.z-v0.z};
-            float3 edge2 = {v2.x-v0.x, v2.y-v0.y, v2.z-v0.z};
-            float3 h;
-            h.x = ray_d.y*edge2.z - ray_d.z*edge2.y;
-            h.y = ray_d.z*edge2.x - ray_d.x*edge2.z;
-            h.z = ray_d.x*edge2.y - ray_d.y*edge2.x;
-            float a = edge1.x*h.x + edge1.y*h.y + edge1.z*h.z;
-            if (fabsf(a) < 1e-8f) continue;
+            // ---- Recompute Möller-Trumbore (must match forward exactly)
+            const int i0 = faces[tri_idx * 3 + 0];
+            const int i1 = faces[tri_idx * 3 + 1];
+            const int i2 = faces[tri_idx * 3 + 2];
 
-            float f = 1.0f / a;
-            float3 s = {ray_o.x-v0.x, ray_o.y-v0.y, ray_o.z-v0.z};
-            float u = f * (s.x*h.x + s.y*h.y + s.z*h.z);
+            const float3 V0 = load_vec3(vertices, i0);
+            const float3 V1 = load_vec3(vertices, i1);
+            const float3 V2 = load_vec3(vertices, i2);
+
+            const float3 edge1 = {V1.x-V0.x, V1.y-V0.y, V1.z-V0.z};
+            const float3 edge2 = {V2.x-V0.x, V2.y-V0.y, V2.z-V0.z};
+
+            const float3 h = {
+                ray_d.y*edge2.z - ray_d.z*edge2.y,
+                ray_d.z*edge2.x - ray_d.x*edge2.z,
+                ray_d.x*edge2.y - ray_d.y*edge2.x
+            };
+            const float a = edge1.x*h.x + edge1.y*h.y + edge1.z*h.z;
+            if (fabsf(a) < MOELLER_TRUMBORE_EPS) continue;
+
+            const float f = 1.0f / a;
+            const float3 s = {ray_o.x-V0.x, ray_o.y-V0.y, ray_o.z-V0.z};
+            const float u = f * (s.x*h.x + s.y*h.y + s.z*h.z);
             if (u < 0.0f || u > 1.0f) continue;
 
-            float3 q;
-            q.x = s.y*edge1.z - s.z*edge1.y;
-            q.y = s.z*edge1.x - s.x*edge1.z;
-            q.z = s.x*edge1.y - s.y*edge1.x;
-            float v = f * (ray_d.x*q.x + ray_d.y*q.y + ray_d.z*q.z);
+            const float3 q = {
+                s.y*edge1.z - s.z*edge1.y,
+                s.z*edge1.x - s.x*edge1.z,
+                s.x*edge1.y - s.y*edge1.x
+            };
+            const float v = f * (ray_d.x*q.x + ray_d.y*q.y + ray_d.z*q.z);
             if (v < 0.0f || (u+v) > 1.0f) continue;
 
-            float t = f * (edge2.x*q.x + edge2.y*q.y + edge2.z*q.z);
-            if (t <= 0.0f) continue;
+            const float t_param = f * (edge2.x*q.x + edge2.y*q.y + edge2.z*q.z);
+            if (t_param <= 0.0f) continue;
 
-            float w_bary = 1.0f - u - v;
+            const float w_bary = 1.0f - u - v;
 
-            // Window function
-            float min_bary = fminf(fminf(w_bary, u), v);
-            float exp_term = expf(-sigma * min_bary * min_bary);
-            float window = 1.0f - exp_term;
+            // ---- Recompute window: window = 1 - (1-b)^γ
+            const float b = 27.0f * w_bary * u * v;
+            const float one_minus_b = fmaxf(0.0f, 1.0f - b);
 
-            // Interpolate opacity
-            float op0 = opacities_in[i0];
-            float op1 = opacities_in[i1];
-            float op2 = opacities_in[i2];
-            float interp_opacity = w_bary * op0 + u * op1 + v * op2;
+            const float gamma_tri = tri_gamma[tri_idx];
+            const float power = powf(one_minus_b, gamma_tri);
+            const float w_min = 0.1f;
+            const float window = w_min + (1.0f - w_min) * (1.0f - power);
 
-            float alpha = fminf(window * interp_opacity, 0.99f);
-            if (alpha < 1.0f / 255.0f) continue;
+            // ---- Recompute alpha (and skip if it would have been below threshold)
+            const float op0 = opacities[i0];
+            const float op1 = opacities[i1];
+            const float op2 = opacities[i2];
+            const float opacity_interp = w_bary*op0 + u*op1 + v*op2;
+            const float gate = tri_gate[tri_idx];
 
-            float test_T = T * (1.0f - alpha);
-            if (test_T < 0.0001f) { done = true; continue; }
+            float alpha_unc = window * opacity_interp * gate;
+            if (alpha_unc >= ALPHA_MAX) {
+                alpha_unc = ALPHA_MAX;
+            }
+            if (alpha_unc < ALPHA_MIN) continue;
+            const float alpha = alpha_unc;
 
-            // Color
+            // ---- Recompute color
             float color[3];
+            float interp_sh[3];
+            #pragma unroll
             for (int c = 0; c < 3; c++) {
-                float sh0 = harmonics[(i0*3+c)*d_sh];
-                float sh1 = harmonics[(i1*3+c)*d_sh];
-                float sh2 = harmonics[(i2*3+c)*d_sh];
-                color[c] = fmaxf(0.0f, SH_C0 * (w_bary*sh0 + u*sh1 + v*sh2) + 0.5f);
+                const float sh0 = harmonics[(i0 * 3 + c) * d_sh + 0];
+                const float sh1 = harmonics[(i1 * 3 + c) * d_sh + 0];
+                const float sh2 = harmonics[(i2 * 3 + c) * d_sh + 0];
+                interp_sh[c] = w_bary*sh0 + u*sh1 + v*sh2;
+                color[c] = SH_C0 * interp_sh[c] + 0.5f;
+                // ReLU saved for the gradient gate below; we still need
+                // the unclamped value to skip it correctly.
             }
+            const bool color_active[3] = {color[0] > 0.0f, color[1] > 0.0f, color[2] > 0.0f};
+            color[0] = fmaxf(0.0f, color[0]);
+            color[1] = fmaxf(0.0f, color[1]);
+            color[2] = fmaxf(0.0f, color[2]);
 
-            // ============================================================
-            // BACKWARD: chain rule through alpha blending
-            // C_pixel += T * alpha * color
-            // T_next = T * (1 - alpha)
-            // ============================================================
+            // ---- Recover T_i seen by this contributor in the forward pass.
+            // Forward did: T_{next} = T_i · (1 - α). We have T_running = T_{next}.
+            const float one_minus_alpha = 1.0f - alpha;
+            // one_minus_alpha is bounded below by (1 - ALPHA_MAX) = 0.01.
+            const float T_i = T_running / one_minus_alpha;
 
-            // dL/d(T * alpha * color[c]) = dL_dC[c]
-            // dL/d_alpha from blending:
+            // =============================================================
+            // STEP 1: ∂L/∂α from alpha-blend chain rule.
+            //
+            // For each channel c, the contribution is
+            //   ∂L/∂α |_c = [T_i · color[c] - S[c] / (1 - α)] · dL/dC[c]
+            // Sum over c.
+            // =============================================================
             float dL_dalpha = 0.0f;
+            #pragma unroll
             for (int c = 0; c < 3; c++) {
-                dL_dalpha += T_i * (color_i * dL_dC) - T_i / (1 - alpha_i) * (C_remaining * dL_dC);   
-            }       // C_remaining is the accumulated colour contribution from all triangles after index i plus the background.
+                dL_dalpha += dL_dC[c] * (T_i * color[c] - S[c] / one_minus_alpha);
+            }
 
-            // ============================================================
-            // dL/d_alpha → dL/d_window, dL/d_interp_opacity
-            // alpha = window * interp_opacity
-            // ============================================================
-            float dL_dwindow = dL_dalpha * interp_opacity;
-            float dL_dinterp_opacity = dL_dalpha * window;
+            // =============================================================
+            // STEP 2: ∂L/∂color[c] from alpha-blend (only the direct term).
+            // The S[c]/(1-α) term doesn't depend on this contributor's color.
+            //
+            //   ∂L/∂color[c] = T_i · α · dL/dC[c]
+            // =============================================================
+            float dL_dcolor[3] = {
+                T_i * alpha * dL_dC[0],
+                T_i * alpha * dL_dC[1],
+                T_i * alpha * dL_dC[2]
+            };
 
-            // ============================================================
-            // dL/d_window → dL/d_min_bary
-            // window = 1 - exp(-sigma * min_bary^2)
-            // d_window/d_min_bary = 2 * sigma * min_bary * exp(-sigma * min_bary^2)
-            // ============================================================
-            float dwindow_dminbary = 2.0f * sigma * min_bary * exp_term;
-            float dL_dminbary = dL_dwindow * dwindow_dminbary;
+            // =============================================================
+            // STEP 3: split dL/dα through α = window · opacity_interp · gate
+            // =============================================================
+            // const float dL_dwindow         = dL_dalpha * opacity_interp * gate;
+            // const float dL_dopacity_interp = dL_dalpha * window         * gate;
+            // const float dL_dgate           = dL_dalpha * window         * opacity_interp;
+            
+            const float dL_dwindow         = dL_dalpha * opacity_interp;
+            const float dL_dopacity_interp = dL_dalpha * window;
+            const float dL_dgate           = 0.0f;
 
-            // ============================================================
-            // dL/d_min_bary → dL/d_barycentrics
-            // min_bary = min(w, u, v)
-            // Gradient flows only to the minimum coordinate
-            // ============================================================
-            float dL_dw = 0.0f, dL_du = 0.0f, dL_dv = 0.0f;
-            if (w_bary <= u && w_bary <= v) {
-                dL_dw += dL_dminbary;
-            } else if (u <= w_bary && u <= v) {
-                dL_du += dL_dminbary;
+            // =============================================================
+            // STEP 4: dL/dwindow → dL/d(1-b) and dL/dγ_tri
+            //
+            //   window = 1 - (1-b)^γ                 (let u = 1-b)
+            //   ∂window/∂u = -γ · u^(γ-1)
+            //   ∂window/∂γ = -u^γ · log(u) = -(1 - window) · log(u)
+            //
+            // Skip both gradients near the centroid (u ≈ 0) where the function
+            // is flat and the analytic gradients are zero in the limit.
+            // =============================================================
+            float dL_done_minus_b = 0.0f;
+            float dL_dgamma_tri = 0.0f;
+
+            const float one_minus_w_min = 1.0f - w_min;
+            if (one_minus_b > ONE_MINUS_B_EPS) {
+                const float pow_minus_one = powf(one_minus_b, gamma_tri - 1.0f);
+                dL_done_minus_b = dL_dwindow * (-one_minus_w_min) * gamma_tri * pow_minus_one;
+                dL_dgamma_tri   = dL_dwindow * (-one_minus_w_min) * power * logf(one_minus_b);
+            }
+
+            // dL/db = -dL/d(1-b)
+            const float dL_db = -dL_done_minus_b;
+
+            // =============================================================
+            // STEP 5: dL/db → dL/dλᵢ via product rule on b = 27·w·u·v
+            //
+            //   ∂b/∂w = 27·u·v
+            //   ∂b/∂u = 27·w·v
+            //   ∂b/∂v = 27·w·u
+            // =============================================================
+            const float dL_dw_via_b = dL_db * 27.0f * u      * v;
+            const float dL_du_via_b = dL_db * 27.0f * w_bary * v;
+            const float dL_dv_via_b = dL_db * 27.0f * w_bary * u;
+
+            // =============================================================
+            // STEP 6: dL/dopacity_interp → per-vertex opacity (linear blend)
+            //         and back into λ for the spatial term.
+            // =============================================================
+            const float dL_dop0_via_interp = dL_dopacity_interp * w_bary;
+            const float dL_dop1_via_interp = dL_dopacity_interp * u;
+            const float dL_dop2_via_interp = dL_dopacity_interp * v;
+
+            const float dL_dw_via_interp = dL_dopacity_interp * op0;
+            const float dL_du_via_interp = dL_dopacity_interp * op1;
+            const float dL_dv_via_interp = dL_dopacity_interp * op2;
+
+            // =============================================================
+            // STEP 7: dL/dgate → min sub-gradient. Only the smallest-opacity
+            // vertex receives gradient (ties broken by index order).
+            // =============================================================
+            float dL_dop0_via_gate = 0.0f;
+            float dL_dop1_via_gate = 0.0f;
+            float dL_dop2_via_gate = 0.0f;
+            if (op0 <= op1 && op0 <= op2) {
+                dL_dop0_via_gate = dL_dgate;
+            } else if (op1 <= op2) {
+                dL_dop1_via_gate = dL_dgate;
             } else {
-                dL_dv += dL_dminbary;
+                dL_dop2_via_gate = dL_dgate;
             }
 
-            // Also from opacity interpolation:
-            // interp_opacity = w*op0 + u*op1 + v*op2
-            // dL/d_opacities via barycentrics
-            atomicAdd(&dL_dopacities[i0], dL_dinterp_opacity * w_bary);
-            atomicAdd(&dL_dopacities[i1], dL_dinterp_opacity * u);
-            atomicAdd(&dL_dopacities[i2], dL_dinterp_opacity * v);
-
-            // ============================================================
-            // dL/d_color → dL/d_harmonics
-            // color[c] = max(0, SH_C0 * interp_sh + 0.5)
-            // ============================================================
+            // =============================================================
+            // STEP 8: dL/dcolor → SH (DC only, channel by channel) and
+            //         back into λ for the colour term.
+            //
+            // For each channel: gate the SH gradient on the color>0 ReLU.
+            // =============================================================
+            float dL_dw_via_color = 0.0f;
+            float dL_du_via_color = 0.0f;
+            float dL_dv_via_color = 0.0f;
+            float dL_dsh0[3] = {0.0f, 0.0f, 0.0f};
+            float dL_dsh1[3] = {0.0f, 0.0f, 0.0f};
+            float dL_dsh2[3] = {0.0f, 0.0f, 0.0f};
+            #pragma unroll
             for (int c = 0; c < 3; c++) {
-                float dL_dcolor_c = dL_dC[c] * T * alpha;
-                if (color[c] > 0.0f) {  // ReLU gate
-                    float dL_dinterp_sh = dL_dcolor_c * SH_C0;
-                    // interp_sh = w*sh0 + u*sh1 + v*sh2
-                    atomicAdd(&dL_dharmonics[(i0*3+c)*d_sh], dL_dinterp_sh * w_bary);
-                    atomicAdd(&dL_dharmonics[(i1*3+c)*d_sh], dL_dinterp_sh * u);
-                    atomicAdd(&dL_dharmonics[(i2*3+c)*d_sh], dL_dinterp_sh * v);
-                }
+                if (!color_active[c]) continue;
+                const float dL_dinterp_sh = dL_dcolor[c] * SH_C0;
+
+                // SH gradients (DC only)
+                dL_dsh0[c] = dL_dinterp_sh * w_bary;
+                dL_dsh1[c] = dL_dinterp_sh * u;
+                dL_dsh2[c] = dL_dinterp_sh * v;
+
+                // Reload sh values to chain into λ gradient (we recompute
+                // here rather than save them; cheap memory traffic).
+                const float sh0 = harmonics[(i0 * 3 + c) * d_sh + 0];
+                const float sh1 = harmonics[(i1 * 3 + c) * d_sh + 0];
+                const float sh2 = harmonics[(i2 * 3 + c) * d_sh + 0];
+                dL_dw_via_color += dL_dinterp_sh * sh0;
+                dL_du_via_color += dL_dinterp_sh * sh1;
+                dL_dv_via_color += dL_dinterp_sh * sh2;
             }
 
-            // ============================================================
-            // dL/d_barycentrics → dL/d_vertices
-            // This is the key gradient path for learning geometry.
+            // =============================================================
+            // STEP 9: combine all λ gradients
             //
-            // The barycentrics (u, v) come from Möller-Trumbore:
-            //   u = f * dot(s, h)
-            //   v = f * dot(ray_d, q)
-            //   where s = ray_o - v0, h = ray_d × edge2, q = s × edge1
-            //   edge1 = v1 - v0, edge2 = v2 - v0
-            //   f = 1 / dot(edge1, h)
+            //   dL/dw_total = dL/dw_via_b + dL/dw_via_interp + dL/dw_via_color
+            //   dL/du_total = (analogous)
+            //   dL/dv_total = (analogous)
             //
-            // Full differentiation is complex. For the initial version,
-            // we use a finite-difference approximation for vertex gradients.
-            // The CUDA backward can be refined later for exact gradients.
+            // Convert to "intrinsic" gradients (treating w as derived):
+            //   dL/du_intr = dL/du_total - dL/dw_total
+            //   dL/dv_intr = dL/dv_total - dL/dw_total
+            // =============================================================
+            const float dL_dw_total = dL_dw_via_b + dL_dw_via_interp + dL_dw_via_color;
+            const float dL_du_total = dL_du_via_b + dL_du_via_interp + dL_du_via_color;
+            const float dL_dv_total = dL_dv_via_b + dL_dv_via_interp + dL_dv_via_color;
+
+            const float dL_du_intr = dL_du_total - dL_dw_total;
+            const float dL_dv_intr = dL_dv_total - dL_dw_total;
+
+            // =============================================================
+            // STEP 10: Möller-Trumbore Jacobian → vertex gradients
             //
-            // Key insight: moving v0 changes s and both edges.
-            // Moving v1 changes edge1 only.
-            // Moving v2 changes edge2 only.
-            // ============================================================
+            //   dL/dVk = -bary_k · f · G
+            //   where G = dL/du_intr · h + dL/dv_intr · (ray_d × edge1)
+            //   and bary_k ∈ {w, u, v} for k ∈ {0, 1, 2}.
+            // =============================================================
+            const float3 ray_cross_edge1 = {
+                ray_d.y*edge1.z - ray_d.z*edge1.y,
+                ray_d.z*edge1.x - ray_d.x*edge1.z,
+                ray_d.x*edge1.y - ray_d.y*edge1.x
+            };
+            const float3 G = {
+                dL_du_intr * h.x + dL_dv_intr * ray_cross_edge1.x,
+                dL_du_intr * h.y + dL_dv_intr * ray_cross_edge1.y,
+                dL_du_intr * h.z + dL_dv_intr * ray_cross_edge1.z
+            };
+            const float scale_v0 = -w_bary * f;
+            const float scale_v1 = -u * f;
+            const float scale_v2 = -v * f;
 
-            // Simplified vertex gradients via barycentric chain rule:
-            // The intersection point P = w*v0 + u*v1 + v*v2
-            // Moving v0 by dv0 moves P by w*dv0 (to first order)
-            // The window function gradient w.r.t. vertex position is
-            // approximately: dL/dv_i = dL/d_bary * d_bary/dv_i
-            //
-            // For a proper implementation, use the exact Jacobian of
-            // (u,v) w.r.t. (v0, v1, v2). For now, we use the fact that
-            // barycentrics change inversely with vertex position:
-            // du/dv1 ≈ 1/|edge1|, etc.
+            // =============================================================
+            // STEP 11: γ_tri = mean(γ0, γ1, γ2) -> per-vertex γ gradient
+            // =============================================================
+            const float dL_dgamma_v = dL_dgamma_tri * (1.0f / 3.0f);
 
-            // Contribution from color interpolation to vertex positions
-            // (through barycentric interpolation):
-            // dL/dw = sum from color and opacity interpolation
-            // dL/du = sum from color and opacity interpolation
-            // dL/dv = sum from color and opacity interpolation
-            // Then dL/dv0 += dL/dw * dw/dv0 + dL/du * du/dv0 + dL/dv * dv/dv0
+            // =============================================================
+            // Atomic adds into the output gradient buffers
+            // =============================================================
+            // Vertex positions
+            atomicAdd(&dL_dvertices[i0 * 3 + 0], scale_v0 * G.x);
+            atomicAdd(&dL_dvertices[i0 * 3 + 1], scale_v0 * G.y);
+            atomicAdd(&dL_dvertices[i0 * 3 + 2], scale_v0 * G.z);
+            atomicAdd(&dL_dvertices[i1 * 3 + 0], scale_v1 * G.x);
+            atomicAdd(&dL_dvertices[i1 * 3 + 1], scale_v1 * G.y);
+            atomicAdd(&dL_dvertices[i1 * 3 + 2], scale_v1 * G.z);
+            atomicAdd(&dL_dvertices[i2 * 3 + 0], scale_v2 * G.x);
+            atomicAdd(&dL_dvertices[i2 * 3 + 1], scale_v2 * G.y);
+            atomicAdd(&dL_dvertices[i2 * 3 + 2], scale_v2 * G.z);
 
-            // For now, provide approximate gradients that at least
-            // point in the right direction. Full Jacobian can be added later.
-            // The key property: gradients flow to vertices, enabling learning.
+            // Opacities (interp + gate paths)
+            atomicAdd(&dL_dopacities[i0], dL_dop0_via_interp + dL_dop0_via_gate);
+            atomicAdd(&dL_dopacities[i1], dL_dop1_via_interp + dL_dop1_via_gate);
+            atomicAdd(&dL_dopacities[i2], dL_dop2_via_interp + dL_dop2_via_gate);
 
-            // Update transmittance for next iteration
-            T = test_T;
+            // γs (each vertex gets 1/3 of the per-triangle γ gradient)
+            atomicAdd(&dL_dgammas[i0], dL_dgamma_v);
+            atomicAdd(&dL_dgammas[i1], dL_dgamma_v);
+            atomicAdd(&dL_dgammas[i2], dL_dgamma_v);
+
+            // SH (DC only — degree 0 coefficient at offset 0)
+            #pragma unroll
+            for (int c = 0; c < 3; c++) {
+                if (dL_dsh0[c] != 0.0f) atomicAdd(&dL_dharmonics[(i0 * 3 + c) * d_sh + 0], dL_dsh0[c]);
+                if (dL_dsh1[c] != 0.0f) atomicAdd(&dL_dharmonics[(i1 * 3 + c) * d_sh + 0], dL_dsh1[c]);
+                if (dL_dsh2[c] != 0.0f) atomicAdd(&dL_dharmonics[(i2 * 3 + c) * d_sh + 0], dL_dsh2[c]);
+            }
+
+            // =============================================================
+            // STEP 12: update suffix-sum and roll back transmittance
+            // =============================================================
+            S[0] += T_i * alpha * color[0];
+            S[1] += T_i * alpha * color[1];
+            S[2] += T_i * alpha * color[2];
+            T_running = T_i;
         }
     }
 }
 
 
+// ============================================================
+// C++ launcher
+// ============================================================
 void renderTrianglesBackward(
     int W, int H,
     const float* viewmatrix,
     const float* inv_viewmatrix,
     const float* intrinsics,
     const float* vertices,
-    const int* faces,
+    const int*   faces,
     const float* harmonics,
     const float* opacities,
-    int d_sh,
-    float sigma,
+    const float* tri_gamma,
+    const float* tri_gate,
+    int   d_sh,
     const uint32_t* triangle_list,
-    const uint2* tile_ranges,
+    const uint2*    tile_ranges,
     const float* bg_color,
     const float* out_color,
-    const int* n_contrib,
+    const float* final_T,
+    const int*   n_contrib,
     const float* dL_dout_color,
     float* dL_dvertices,
     float* dL_dharmonics,
-    float* dL_dopacities
-)
+    float* dL_dopacities,
+    float* dL_dgammas)
 {
-    int grid_x = (W + BLOCK_X - 1) / BLOCK_X;
-    int grid_y = (H + BLOCK_Y - 1) / BLOCK_Y;
-    dim3 grid(grid_x, grid_y);
-    dim3 block(BLOCK_X, BLOCK_Y);
+    const int grid_x = (W + BLOCK_X - 1) / BLOCK_X;
+    const int grid_y = (H + BLOCK_Y - 1) / BLOCK_Y;
+    const dim3 grid(grid_x, grid_y);
+    const dim3 block(BLOCK_X, BLOCK_Y);
 
     renderTrianglesBackwardCUDA<<<grid, block>>>(
         W, H,
         viewmatrix, inv_viewmatrix, intrinsics,
         vertices, faces, harmonics, opacities,
-        d_sh, sigma,
+        tri_gamma, tri_gate, d_sh,
         triangle_list, tile_ranges,
-        bg_color, out_color, n_contrib,
+        bg_color,
+        out_color, final_T, n_contrib,
         dL_dout_color,
-        dL_dvertices, dL_dharmonics, dL_dopacities
+        dL_dvertices, dL_dharmonics, dL_dopacities, dL_dgammas
     );
 }

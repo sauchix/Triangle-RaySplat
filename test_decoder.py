@@ -1,175 +1,221 @@
-"""Compare: 3D ray-intersection window vs 2D rasterisation window across many viewing angles"""
+"""
+Integration test: encoder -> TriangleAdapter -> DecoderTriangleCUDA -> CUDA rasterizer.
+ 
+Loads the encoder and decoder, fabricates a tiny batch, runs forward and
+backward, and checks that every parameter with requires_grad=True receives
+a nonzero gradient. Special attention to the γ output channel of the
+triangle_head, which is the new wiring most likely to be silently broken.
+ 
+Run from the project root:
+    python test_integration.py
+"""
+ 
 import torch
-
-def ray_triangle_intersect(rays_o, rays_d, v0, v1, v2, eps=1e-8):
-    P = rays_o.shape[0]
-    F = v0.shape[0]
-    ro = rays_o[:, None, :]
-    rd = rays_d[:, None, :]
-    V0 = v0[None, :, :]
-    V1 = v1[None, :, :]
-    V2 = v2[None, :, :]
-    edge1 = V1 - V0
-    edge2 = V2 - V0
-    h = torch.cross(rd.expand(P, F, 3), edge2.expand(P, F, 3), dim=-1)
-    a = (edge1.expand(P, F, 3) * h).sum(dim=-1)
-    parallel = a.abs() < eps
-    f = 1.0 / (a + eps * parallel.float())
-    s = ro.expand(P, F, 3) - V0.expand(P, F, 3)
-    u = f * (s * h).sum(dim=-1)
-    q = torch.cross(s, edge1.expand(P, F, 3), dim=-1)
-    v = f * (rd.expand(P, F, 3) * q).sum(dim=-1)
-    t = f * (edge2.expand(P, F, 3) * q).sum(dim=-1)
-    w = 1.0 - u - v
-    hit_mask = (~parallel) & (u >= 0) & (v >= 0) & ((u + v) <= 1) & (t > 0)
-    hit_t = torch.where(hit_mask, t, torch.tensor(float('inf')))
-    bary = torch.stack([w, u, v], dim=-1)
-    return hit_t, bary, hit_mask
-
-def compute_2d_barycentrics(pixel_coords, v0_2d, v1_2d, v2_2d, eps=1e-8):
-    P = pixel_coords.shape[0]
-    F = v0_2d.shape[0]
-    px = pixel_coords[:, None, :]
-    a = v0_2d[None, :, :]
-    b = v1_2d[None, :, :]
-    c = v2_2d[None, :, :]
-    v0v1 = b - a
-    v0v2 = c - a
-    v0p = px.expand(P, F, 2) - a.expand(P, F, 2)
-    d00 = (v0v1 * v0v1).sum(dim=-1)
-    d01 = (v0v1 * v0v2).sum(dim=-1)
-    d11 = (v0v2 * v0v2).sum(dim=-1)
-    d20 = (v0p * v0v1.expand(P, F, 2)).sum(dim=-1)
-    d21 = (v0p * v0v2.expand(P, F, 2)).sum(dim=-1)
-    denom = d00 * d11 - d01 * d01
-    denom = denom + eps * (denom.abs() < eps).float()
-    u = (d11 * d20 - d01 * d21) / denom
-    v = (d00 * d21 - d01 * d20) / denom
-    w = 1.0 - u - v
-    return torch.stack([w, u, v], dim=-1)
-
-def project_to_screen(vertices_3d, intrinsic):
-    projected = (intrinsic @ vertices_3d.T).T
-    return projected[:, :2] / projected[:, 2:3]
-
-H, W = 64, 64
-focal = 50.0
-intrinsic = torch.tensor([[focal, 0, W/2], [0, focal, H/2], [0, 0, 1]])
-y, x = torch.meshgrid(
-    torch.arange(H, dtype=torch.float32),
-    torch.arange(W, dtype=torch.float32), indexing="ij")
-pixel_coords = torch.stack([x + 0.5, y + 0.5], dim=-1).reshape(-1, 2)
-pixels_3d = torch.stack([x + 0.5, y + 0.5, torch.ones_like(x)], dim=-1).reshape(-1, 3)
-camera_dirs = (torch.inverse(intrinsic) @ pixels_3d.T).T
-rays_d = camera_dirs / camera_dirs.norm(dim=-1, keepdim=True)
-rays_o = torch.zeros_like(rays_d)
-faces = torch.tensor([[0, 1, 3], [0, 3, 2]], dtype=torch.long)
-vertex_colors = torch.tensor([
-    [1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
-    [0.0, 0.0, 1.0], [1.0, 1.0, 0.0],
-])
-
-def render_3d_window(verts, sigma=10.0):
-    v0 = verts[faces[:, 0]]
-    v1 = verts[faces[:, 1]]
-    v2 = verts[faces[:, 2]]
-    hit_t, bary, hit_mask = ray_triangle_intersect(rays_o, rays_d, v0, v1, v2)
-    closest_face = hit_t.argmin(dim=1)
-    closest_mask = hit_mask.gather(1, closest_face.unsqueeze(1)).squeeze(1)
-    closest_bary = bary.gather(1, closest_face.unsqueeze(1).unsqueeze(2).expand(-1, -1, 3)).squeeze(1)
-    min_bary = closest_bary.min(dim=-1).values
-    window = (1.0 - torch.exp(-sigma * min_bary * min_bary)) * closest_mask.float()
-    face_cols = vertex_colors[faces]
-    closest_colors = face_cols[closest_face]
-    pixel_color = (closest_bary.unsqueeze(-1) * closest_colors).sum(dim=1)
-    pixel_color = pixel_color * window.unsqueeze(-1)
-    return pixel_color.reshape(H, W, 3)
-
-def render_2d_window(verts, sigma=10.0):
-    v0 = verts[faces[:, 0]]
-    v1 = verts[faces[:, 1]]
-    v2 = verts[faces[:, 2]]
-    hit_t, bary_3d, hit_mask = ray_triangle_intersect(rays_o, rays_d, v0, v1, v2)
-    closest_face = hit_t.argmin(dim=1)
-    closest_mask = hit_mask.gather(1, closest_face.unsqueeze(1)).squeeze(1)
-    v0_2d = project_to_screen(v0, intrinsic)
-    v1_2d = project_to_screen(v1, intrinsic)
-    v2_2d = project_to_screen(v2, intrinsic)
-    bary_2d = compute_2d_barycentrics(pixel_coords, v0_2d, v1_2d, v2_2d)
-    closest_bary_2d = bary_2d.gather(1, closest_face.unsqueeze(1).unsqueeze(2).expand(-1, -1, 3)).squeeze(1)
-    min_bary = closest_bary_2d.min(dim=-1).values
-    window = (1.0 - torch.exp(-sigma * min_bary * min_bary)) * closest_mask.float()
-    closest_bary_3d = bary_3d.gather(1, closest_face.unsqueeze(1).unsqueeze(2).expand(-1, -1, 3)).squeeze(1)
-    face_cols = vertex_colors[faces]
-    closest_colors = face_cols[closest_face]
-    pixel_color = (closest_bary_3d.unsqueeze(-1) * closest_colors).sum(dim=1)
-    pixel_color = pixel_color * window.unsqueeze(-1)
-    return pixel_color.reshape(H, W, 3)
-
-def run_optimization(render_fn, init_verts, target_image, num_steps=50, lr=0.01):
-    verts = init_verts.clone().detach().requires_grad_(True)
-    optimizer = torch.optim.Adam([verts], lr=lr)
-    losses = []
-    for step in range(num_steps):
-        optimizer.zero_grad()
-        rendered = render_fn(verts)
-        loss = ((rendered - target_image) ** 2).mean()
-        loss.backward()
-        optimizer.step()
-        losses.append(loss.item())
-    vertex_error = (verts.detach() - target_verts).norm().item()
-    return losses, vertex_error
-
+ 
+from src.model.encoder.encoder_triangleraysplat import (
+    EncoderTriangleRaySplat, EncoderTriangleRaySplatCfg,
+)
+from src.model.encoder.common.gaussian_adapter import TriangleAdapterCfg
+from src.model.encoder.visualization.encoder_visualizer_depthsplat_cfg import (
+    EncoderVisualizerDepthSplatCfg,
+)
+from src.model.decoder.decoder_triangle_cuda import (
+    DecoderTriangleCUDA, DecoderTriangleCUDACfg,
+)
+ 
+ 
 # ============================================================
-# Test across many viewing angles
-# Near edge stays at z=near_z, far edge moves further away
-# depth_ratio = far_z / near_z — higher = more perspective distortion
+# Build a minimal encoder config
 # ============================================================
-print("=" * 70)
-print("3D WINDOW vs 2D RASTERISATION across viewing angles")
-print("=" * 70)
-print(f"\n{'Depth Ratio':<14} {'3D Vertex Err':<16} {'2D Vertex Err':<16} {'3D/2D':<10} {'3D Better?'}")
-print("-" * 70)
-
-near_z = 3.0
-depth_ratios = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0]
-
-results_3d = []
-results_2d = []
-
-for ratio in depth_ratios:
-    far_z = near_z * ratio
-
-    target_verts = torch.tensor([
-        [0.1, 0.1, near_z], [1.1, 0.1, near_z],
-        [0.1, 1.1, far_z],  [1.1, 1.1, far_z],
-    ])
-    init_verts = torch.tensor([
-        [0.0, 0.0, near_z], [1.0, 0.0, near_z],
-        [0.0, 1.0, far_z],  [1.0, 1.0, far_z],
-    ])
-
+# Mirror the values your re10k experiment uses; if anything here is
+# wrong for your setup, the encoder forward will fail fast.
+def make_encoder_cfg() -> EncoderTriangleRaySplatCfg:
+    return EncoderTriangleRaySplatCfg(
+        name="triangleraysplat",
+        d_feature=128,
+        num_depth_candidates=128,
+        num_surfaces=1,
+        visualizer=EncoderVisualizerDepthSplatCfg(
+            num_samples=8,
+            min_resolution=256,
+            export_ply=False,
+        ),
+        triangle_adapter=TriangleAdapterCfg(
+            sh_degree=4,
+            gamma_min=1.0,
+            gamma_max=20.0,
+        ),
+        unimatch_weights_path=None,            # skip pretrained for test
+        downscale_factor=4,
+        shim_patch_size=4,
+        multiview_trans_attn_split=2,
+        costvolume_unet_feat_dim=128,
+        costvolume_unet_channel_mult=[1, 1, 1],
+        costvolume_unet_attn_res=[],
+        depth_unet_feat_dim=64,
+        depth_unet_attn_res=[],
+        depth_unet_channel_mult=[1, 1, 1],
+        num_scales=1,
+        upsample_factor=4,
+        lowest_feature_resolution=4,
+        depth_unet_channels=64,
+        grid_sample_disable_cudnn=False,
+        init_sh_input_img=True,
+        feature_upsampler_channels=64,
+        triangle_regressor_channels=64,
+        supervise_intermediate_depth=False,
+        return_depth=False,
+        train_depth_only=False,
+        monodepth_vit_type="vits",
+        local_mv_match=2,
+        init_gamma_moderate=False,
+    )
+ 
+ 
+# ============================================================
+# Minimal dataset config stub (DecoderTriangleCUDA reads bg_color)
+# ============================================================
+class FakeDatasetCfg:
+    background_color = [0.0, 0.0, 0.0]
+ 
+ 
+def main():
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+ 
+    H, W = 64, 64       # small for fast test
+    B, V = 1, 2         # one batch element, two input views
+ 
+    # ---- Build models
+    print("Building encoder...")
+    encoder = EncoderTriangleRaySplat(make_encoder_cfg()).to(device)
+    encoder.train()
+    GAMMA_CH = 1
     with torch.no_grad():
-        target_image = render_3d_window(target_verts)
+        encoder.triangle_head[-1].weight[GAMMA_CH:GAMMA_CH+1].zero_()
+        encoder.triangle_head[-1].bias[GAMMA_CH].fill_(-2.94)
+ 
+    print("Building decoder...")
+    decoder = DecoderTriangleCUDA(
+        DecoderTriangleCUDACfg(name="triangle_cuda"),
+        FakeDatasetCfg(),
+    ).to(device)
+ 
+    # ---- Fabricate a tiny batch
+    # Images: random in [0, 1]
+    image = torch.rand(B, V, 3, H, W, device=device)
+ 
+    # Identity-ish extrinsics (slightly offset so two views differ)
+    extrinsics = torch.eye(4, device=device).expand(B, V, 4, 4).clone()
+    extrinsics[:, 1, 0, 3] = 0.1     # offset second view in X
+ 
+    # Normalised intrinsics (DepthSplat convention: fx/W, cx/W, fy/H, cy/H)
+    intrinsics = torch.tensor(
+        [[0.5, 0.0, 0.5],
+         [0.0, 0.5, 0.5],
+         [0.0, 0.0, 1.0]],
+        device=device,
+    ).expand(B, V, 3, 3).contiguous()
+ 
+    near = torch.full((B, V), 0.5, device=device)
+    far  = torch.full((B, V), 100.0, device=device)
+ 
+    context = {
+        "image": image,
+        "extrinsics": extrinsics,
+        "intrinsics": intrinsics,
+        "near": near,
+        "far": far,
+    }
+ 
+    # ---- Forward through encoder
+    print("\nRunning encoder forward...")
+    triangles = encoder(context, global_step=0)
+    print(f"  vertices: {triangles.vertices.shape} {triangles.vertices.dtype}")
+    print(f"  faces:    {triangles.faces.shape} {triangles.faces.dtype}")
+    print(f"  opacity:  {triangles.opacities.shape} (range: "
+          f"{triangles.opacities.min().item():.3f} - {triangles.opacities.max().item():.3f})")
+    print(f"  gammas:   {triangles.gammas.shape} (range: "
+          f"{triangles.gammas.min().item():.3f} - {triangles.gammas.max().item():.3f})")
+    print(f"  harmonics:{triangles.harmonics.shape}")
+ 
+    # ---- Forward through decoder (CUDA rasterizer)
+    print("\nRunning decoder forward (CUDA rasterizer)...")
+    out = decoder(triangles, extrinsics, intrinsics, near, far, (H, W))
+    color = out.color
+    print(f"  color:    {color.shape} (range: "
+          f"{color.min().item():.4f} - {color.max().item():.4f})")
+    assert color.requires_grad, "Output color is not on the autograd graph!"
+ 
+    # ---- Backward
+    print("\nRunning backward...")
+    target = torch.rand_like(color)
+    loss = (color - target).abs().mean()
+    print(f"  loss: {loss.item():.4f}")
+    loss.backward()
+ 
+    # ---- Check gradients on every encoder parameter
+    print("\nChecking gradients on encoder parameters...")
+    zero_grad_params = []
+    nonzero_grad_params = []
+    for name, p in encoder.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.grad is None:
+            zero_grad_params.append((name, "grad is None"))
+        elif p.grad.abs().sum().item() == 0.0:
+            zero_grad_params.append((name, "grad is all zero"))
+        else:
+            nonzero_grad_params.append((name, p.grad.norm().item()))
+ 
+    print(f"  parameters with nonzero grad: {len(nonzero_grad_params)}")
+    print(f"  parameters with zero grad:    {len(zero_grad_params)}")
+ 
+    # ---- Special check: γ output channel of triangle_head
+    # The last conv of triangle_head outputs num_triangle_parameters channels.
+    # Channel 1 is γ. If THIS channel's grad is zero, something is broken
+    # in the γ wiring even if other parameters are fine.
+    last_conv_w = encoder.triangle_head[-1].weight   # [out_ch, in_ch, 3, 3]
+    last_conv_b = encoder.triangle_head[-1].bias     # [out_ch]
+    GAMMA_CH = 1
+    gamma_w_grad_norm = last_conv_w.grad[GAMMA_CH:GAMMA_CH+1].norm().item() if last_conv_w.grad is not None else 0.0
+    gamma_b_grad_norm = last_conv_b.grad[GAMMA_CH:GAMMA_CH+1].norm().item() if last_conv_b.grad is not None else 0.0
+    print(f"\n  γ-channel weight grad norm: {gamma_w_grad_norm:.6f}")
+    print(f"  γ-channel bias   grad norm: {gamma_b_grad_norm:.6f}")
+ 
+    # ---- Verdict
+    print("\n" + "=" * 60)
+    if zero_grad_params:
+        print("FAIL: some parameters did not receive gradient:")
+        for name, why in zero_grad_params[:10]:
+            print(f"  - {name}: {why}")
+        if len(zero_grad_params) > 10:
+            print(f"  ... and {len(zero_grad_params) - 10} more")
+    elif gamma_w_grad_norm == 0.0 and gamma_b_grad_norm == 0.0:
+        print("FAIL: γ-channel of triangle_head got zero gradient.")
+        print("  The γ wiring (encoder → adapter → decoder → CUDA) is broken.")
+    else:
+        print("PASS: every encoder parameter got nonzero gradient.")
+        print("  The γ wiring is intact.")
+    print("=" * 60)
+    
+    print("\nGradient magnitude statistics:")
+    all_norms = [(name, p.grad.norm().item()) for name, p in encoder.named_parameters()
+                if p.grad is not None and p.grad.abs().sum() > 0]
+    all_norms.sort(key=lambda x: -x[1])
+    print("  Top 5 by grad norm:")
+    for name, n in all_norms[:5]:
+        print(f"    {n:.6e}  {name}")
+    print("  Bottom 5 by grad norm:")
+    for name, n in all_norms[-5:]:
+        print(f"    {n:.6e}  {name}")
 
-    losses_3d, err_3d = run_optimization(render_3d_window, init_verts, target_image)
-    losses_2d, err_2d = run_optimization(render_2d_window, init_verts, target_image)
+    # Now check γ-channel against this distribution
+    print(f"\n  γ-channel weight: {gamma_w_grad_norm:.6e}")
+    print(f"  γ-channel bias:   {gamma_b_grad_norm:.6e}")
+    print(f"  median grad norm: {sorted([n for _, n in all_norms])[len(all_norms)//2]:.6e}")
 
-    results_3d.append(err_3d)
-    results_2d.append(err_2d)
-
-    ratio_str = f"{ratio:.1f}x"
-    advantage = err_2d / (err_3d + 1e-8)
-    better = "YES" if err_3d < err_2d else "NO"
-
-    print(f"{ratio_str:<14} {err_3d:<16.4f} {err_2d:<16.4f} {advantage:<10.2f} {better}")
-
-print("\n" + "=" * 70)
-print("SUMMARY")
-print("=" * 70)
-avg_3d = sum(results_3d) / len(results_3d)
-avg_2d = sum(results_2d) / len(results_2d)
-wins_3d = sum(1 for a, b in zip(results_3d, results_2d) if a < b)
-print(f"Average vertex error — 3D: {avg_3d:.4f}, 2D: {avg_2d:.4f}")
-print(f"3D window wins {wins_3d}/{len(depth_ratios)} viewing angles")
-print(f"Overall advantage: {avg_2d/avg_3d:.2f}x more accurate vertex positions")
+ 
+if __name__ == "__main__":
+    main()
+ 

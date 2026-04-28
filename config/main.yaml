@@ -6,11 +6,11 @@ defaults:
   - loss: [mse]
 
 wandb:
-  project: depthsplat
+  project: triangle-raysplat
   entity: placeholder
   name: placeholder
   mode: online
-  id: null
+  id: z12xuanya
 
 mode: train
 

@@ -5,8 +5,8 @@ num_surfaces: 1                     # 1 triangle mesh per pixel
 
 triangle_adapter:                   # replaces gaussian_adapter block
   sh_degree: 2                      # SH degree (same as depthsplat)
-                                    # NO scale_min/max — triangles don't need them
-
+  gamma_min: 1.0                                # NO scale_min/max — triangles don't need them
+  gamma_max: 20.0
 d_feature: 128
 
 visualizer:

@@ -1,18 +1,12 @@
 /*
- * The original code is under the following copyright:
- * Copyright (C) 2023, Inria
- * GRAPHDECO research group, https://team.inria.fr/graphdeco
- * All rights reserved.
- * 
- * Triangle-RaySplat: Rasterizer Implementation
- * 
- * Orchestrates preprocess → sort → render pipeline.
- * Shared tile infrastructure (getHigherMsb, duplicateWithKeys, 
- * identifyTileRanges) and memory management pattern from 
- * 3DGS / Triangle Splatting.
+ * Triangle-RaySplat: Rasterizer Implementation.
  *
- * The modifications of the code are under the following copyright:
+ * Orchestrates the full forward / backward pipeline. Owns the chunk
+ * allocators, the two utility kernels (duplicateWithKeys,
+ * identifyTileRanges), and the calls into forward.cu / backward.cu.
  *
+ * Original Inria 3DGS rasterizer copyright applies to the structural
+ * pattern (chunk allocation, radix-sort by (tile, depth) keys).
  */
 
 #include "raysplat_impl.h"
@@ -20,399 +14,402 @@
 #include "backward.h"
 #include "auxiliary.h"
 
-#include <iostream>
+#include <cstdio>
+#include <cstring>
 #include <algorithm>
+
 #include <cuda.h>
-#include "cuda_runtime.h"
-#include "device_launch_parameters.h"
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+
 #include <cub/cub.cuh>
 #include <cub/device/device_radix_sort.cuh>
 
 #include <cooperative_groups.h>
-#include <cooperative_groups/reduce.h>
 namespace cg = cooperative_groups;
 
 
 // ============================================================
-// Shared infrastructure from 3DGS / Triangle Splatting
+// State chunk allocators
 // ============================================================
+//
+// Each State::fromChunk runs through the same `obtain` calls in two
+// passes: once with chunk = nullptr (to size the buffer) and once with
+// the real chunk pointer (to populate the State struct).
+//
 
-// Helper function to find the next-highest bit of the MSB
-// on the CPU.
-// A CPU function that finds how many bits you need to represent the number n.
-// Does a binary search for the position of the highest set bit.
-// Used to optimise the radix sort
-uint32_t getHigherMsb(uint32_t n)
+TriangleRaysplat::GeometryState
+TriangleRaysplat::GeometryState::fromChunk(char*& chunk, std::size_t P)
 {
-	uint32_t msb = sizeof(n) * 4;
-	uint32_t step = msb;
-	while (step > 1)
-	{
-		step /= 2;
-		if (n >> msb)
-			msb += step;
-		else
-			msb -= step;
-	}
-	if (n >> msb)
-		msb++;
-	return msb;
+    GeometryState g;
+    obtain(chunk, g.depths,         P, 128);
+    obtain(chunk, g.internal_radii, P, 128);
+    obtain(chunk, g.tiles_touched,  P, 128);
+
+    // Ask CUB how much workspace InclusiveSum needs for this P
+    cub::DeviceScan::InclusiveSum(nullptr, g.scan_size,
+                                  g.tiles_touched, g.tiles_touched, (int)P);
+
+    obtain(chunk, g.scanning_space, g.scan_size, 128);
+    obtain(chunk, g.point_offsets,  P, 128);
+    obtain(chunk, g.screen_v0,      P, 128);
+    obtain(chunk, g.screen_v1,      P, 128);
+    obtain(chunk, g.screen_v2,      P, 128);
+    obtain(chunk, g.tile_rects,     P, 128);
+    obtain(chunk, g.tri_gamma,      P, 128);
+    obtain(chunk, g.tri_gate,       P, 128);
+    return g;
 }
 
-// Generates one key/value pair for all triangle / tile overlaps.
-// Run once per triangle (1:N mapping).
-__global__ void duplicateWithKeys(
-	int P,
-	const float* depths,
-	const uint32_t* offsets,
-	uint2* rect_min,
-	uint2* rect_max,
-	uint64_t* triangle_keys_unsorted,
-	uint32_t* triangle_values_unsorted,
-	int* radii,
-	dim3 grid)
+
+TriangleRaysplat::BinningState
+TriangleRaysplat::BinningState::fromChunk(char*& chunk, std::size_t P)
 {
-	auto idx = cg::this_grid().thread_rank();		// global thread ID = triangle index, each thread handles one triangle
-	if (idx >= P)
-		return;
+    BinningState b;
+    obtain(chunk, b.point_list,              P, 128);
+    obtain(chunk, b.point_list_unsorted,     P, 128);
+    obtain(chunk, b.point_list_keys,         P, 128);
+    obtain(chunk, b.point_list_keys_unsorted, P, 128);
 
-	// Generate no key/value pair for invisible triangles
-	if (radii[idx] > 0)
-	{
-		uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
-		uint2 rect_min_val = rect_min[idx];
-		uint2 rect_max_val = rect_max[idx];
+    cub::DeviceRadixSort::SortPairs(
+        nullptr, b.sorting_size,
+        b.point_list_keys_unsorted, b.point_list_keys,
+        b.point_list_unsorted,      b.point_list,
+        (int)P);
 
-		// For each tile that the bounding rect overlaps, emit a 
-		// key/value pair. The key is |  tile ID  |      depth      |,
-		// and the value is the ID of the triangle. Sorting the values 
-		// with this key yields triangle IDs in a list, such that they
-		// are first sorted by tile and then by depth.
-		for (uint32_t y = rect_min_val.y; y < rect_max_val.y; y++)
-		{
-			for (uint32_t x = rect_min_val.x; x < rect_max_val.x; x++)
-			{
-				uint64_t key = y * grid.x + x;
-				key <<= 32;
-				key |= *((uint32_t*)&depths[idx]);
-				triangle_keys_unsorted[off] = key;
-				triangle_values_unsorted[off] = idx;
-				off++;
-			}
-		}
-	}
+    obtain(chunk, b.list_sorting_space, b.sorting_size, 128);
+    return b;
 }
 
-// Check keys to see if it is at the start/end of one tile's range in 
-// the full sorted list. If yes, write start/end of this tile. 
-// Run once per instanced (duplicated) triangle ID.
-__global__ void identifyTileRanges(int L, uint64_t* point_list_keys, uint2* ranges)
-{
-	auto idx = cg::this_grid().thread_rank();		// One thread per entry in the sorted list
-	if (idx >= L)
-		return;
 
-	// Read tile ID from key. Update start/end of tile range if at limit.
-	uint64_t key = point_list_keys[idx];
-	uint32_t currtile = key >> 32;
-	if (idx == 0)
-		ranges[currtile].x = 0;
-	else
-	{
-		uint32_t prevtile = point_list_keys[idx - 1] >> 32;
-		if (currtile != prevtile)
-		{
-			ranges[prevtile].y = idx;
-			ranges[currtile].x = idx;
-		}
-	}
-	if (idx == L - 1)
-		ranges[currtile].y = L;
+TriangleRaysplat::ImageState
+TriangleRaysplat::ImageState::fromChunk(char*& chunk,
+                                        std::size_t N,
+                                        std::size_t num_tiles)
+{
+    ImageState img;
+    obtain(chunk, img.ranges,    num_tiles, 128);
+    obtain(chunk, img.n_contrib, N,         128);
+    obtain(chunk, img.final_T,   N,         128);
+    return img;
 }
 
 
 // ============================================================
-// State chunk allocation — same pattern as 3DGS
+// Helpers
 // ============================================================
 
-// Device scan passes nullptr as the temp storage makes CUB report how much temp storage it needs
-// The size is stored in geom.scan_size, obtain allocates that much space in the chunk for scanning_space
-// Prefix sum's workspace is pre-allocated in the same chunk as everything else
-// Geometry state stores: per-triangle depths, radii, tiles_touched counts, prefix sum results(point_offsets),
-// projected screen vertices, and tile bounding rectangles.
-TriangleRaysplat::GeometryState TriangleRaysplat::GeometryState::fromChunk(char*& chunk, size_t P)
+// Highest-bit-set helper used to set the radix-sort `end_bit` parameter.
+// Lets CUB skip the high bits that contain no tile-id information.
+static uint32_t getHigherMsb(uint32_t n)
 {
-	GeometryState geom;
-	obtain(chunk, geom.depths, P, 128);
-	obtain(chunk, geom.internal_radii, P, 128);
-	obtain(chunk, geom.tiles_touched, P, 128);
-	cub::DeviceScan::InclusiveSum(nullptr, geom.scan_size, geom.tiles_touched, geom.tiles_touched, P);
-	obtain(chunk, geom.scanning_space, geom.scan_size, 128);
-	obtain(chunk, geom.point_offsets, P, 128);
-	obtain(chunk, geom.screen_v0, P, 128);
-	obtain(chunk, geom.screen_v1, P, 128);
-	obtain(chunk, geom.screen_v2, P, 128);
-	obtain(chunk, geom.rect_min, P, 128);
-	obtain(chunk, geom.rect_max, P, 128);
-	return geom;
-}
-
-// Same pattern, but for the sorted/unsorted key-value lists. P is num_rendered (total tile-triangle pairs)
-// It allocates the unsorted and sorted arrays for both keys and values, plus the workspace CUB needs for 
-// radix sort
-TriangleRaysplat::BinningState TriangleRaysplat::BinningState::fromChunk(char*& chunk, size_t P)
-{
-	BinningState binning;
-	obtain(chunk, binning.point_list, P, 128);
-	obtain(chunk, binning.point_list_unsorted, P, 128);
-	obtain(chunk, binning.point_list_keys, P, 128);
-	obtain(chunk, binning.point_list_keys_unsorted, P, 128);
-	cub::DeviceRadixSort::SortPairs(
-		nullptr, binning.sorting_size,
-		binning.point_list_keys_unsorted, binning.point_list_keys,
-		binning.point_list_unsorted, binning.point_list, P);
-	obtain(chunk, binning.list_sorting_space, binning.sorting_size, 128);
-	return binning;
-}
-
-// Per pixel data, N is H*W. It stores ranges (tile start/end indices) - one uint2 per tile
-// n_contrib is the last sorted list offset per pixel, used by backward pass to know where
-// each pixel stopped blending.
-TriangleRaysplat::ImageState TriangleRaysplat::ImageState::fromChunk(char*& chunk, size_t N)
-{
-	ImageState img;
-	obtain(chunk, img.ranges, N, 128);
-	obtain(chunk, img.n_contrib, N, 128);
-	return img;
+    uint32_t msb = sizeof(n) * 4;
+    uint32_t step = msb;
+    while (step > 1) {
+        step /= 2;
+        if (n >> msb) msb += step;
+        else          msb -= step;
+    }
+    if (n >> msb) msb++;
+    return msb;
 }
 
 
 // ============================================================
-// Forward rendering procedure for differentiable rasterization
-// of triangles via ray-triangle intersection.
+// Utility kernels
+// ============================================================
+//
+// `duplicateWithKeys`: for every (triangle, tile) pair, write a
+//   (tile_id << 32 | depth_bits) key and the triangle index.
+// One thread per triangle; emits zero or more pairs depending on tile
+// coverage.
+//
+__global__ void duplicateWithKeysCUDA(
+    int P,
+    const float*    __restrict__ depths,
+    const uint32_t* __restrict__ offsets,
+    const int4*     __restrict__ tile_rects,
+    const int*      __restrict__ radii,
+    uint64_t*       __restrict__ keys_unsorted,
+    uint32_t*       __restrict__ values_unsorted,
+    int grid_x)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= P) return;
+    if (radii[idx] <= 0) return;
+
+    // Where in the unsorted arrays does this triangle's data go?
+    uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
+
+    const int4 rect = tile_rects[idx];   // (min_x, min_y, max_x, max_y)
+    const int min_x = rect.x;
+    const int min_y = rect.y;
+    const int max_x = rect.z;
+    const int max_y = rect.w;
+
+    // Re-interpret the depth float as bits so it sorts correctly with the
+    // tile id in the high half of the key. Negative depths would break
+    // the bit ordering, but we cull these in preprocess.
+    const uint32_t depth_bits = *((const uint32_t*)&depths[idx]);
+
+    for (int y = min_y; y < max_y; y++) {
+        for (int x = min_x; x < max_x; x++) {
+            uint64_t key = (uint64_t)(y * grid_x + x);
+            key <<= 32;
+            key |= depth_bits;
+            keys_unsorted[off]   = key;
+            values_unsorted[off] = (uint32_t)idx;
+            off++;
+        }
+    }
+}
+
+
+// `identifyTileRanges`: walk the sorted key array and write per-tile
+// [start, end) ranges into the ImageState ranges buffer. One thread per
+// entry of the sorted list.
+__global__ void identifyTileRangesCUDA(
+    int L,
+    const uint64_t* __restrict__ point_list_keys,
+    uint2*          __restrict__ ranges)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= L) return;
+
+    const uint64_t key = point_list_keys[idx];
+    const uint32_t curr_tile = (uint32_t)(key >> 32);
+
+    if (idx == 0) {
+        ranges[curr_tile].x = 0;
+    } else {
+        const uint32_t prev_tile = (uint32_t)(point_list_keys[idx - 1] >> 32);
+        if (curr_tile != prev_tile) {
+            ranges[prev_tile].y = idx;
+            ranges[curr_tile].x = idx;
+        }
+    }
+    if (idx == L - 1) {
+        ranges[curr_tile].y = L;
+    }
+}
+
+
+// ============================================================
+// Forward orchestrator
 // ============================================================
 
 int TriangleRaysplat::forward(
-	std::function<char* (size_t)> geometryBuffer,
-	std::function<char* (size_t)> binningBuffer,
-	std::function<char* (size_t)> imageBuffer,
-	int num_vertices,
-	int num_triangles,
-	const float* vertices,
-	const int* faces,
-	const float* harmonics,
-	const float* opacities,
-	int d_sh,
-	float sigma,
-	const float* viewmatrix,
-	const float* inv_viewmatrix,
-	const float* intrinsics,
-	const float* bg_color,
-	int W, int H,
-	float* out_color,
-	int* radii,
-	bool debug)
+    std::function<char*(std::size_t)> geometryBuffer,
+    std::function<char*(std::size_t)> binningBuffer,
+    std::function<char*(std::size_t)> imageBuffer,
+    int num_vertices,
+    int num_triangles,
+    const float* vertices,
+    const int*   faces,
+    const float* harmonics,
+    const float* opacities,
+    const float* gammas,
+    int   d_sh,
+    const float* viewmatrix,
+    const float* inv_viewmatrix,
+    const float* intrinsics,
+    const float* bg_color,
+    int W, int H,
+    float* out_color,
+    float* final_T,
+    int*   n_contrib,
+    int*   radii,
+    bool   debug)
 {
-	// Computes how many 16x16 tiles cover the image
-	dim3 tile_grid((W + BLOCK_X - 1) / BLOCK_X, (H + BLOCK_Y - 1) / BLOCK_Y, 1);
-	dim3 block(BLOCK_X, BLOCK_Y, 1);
-	int num_tiles = tile_grid.x * tile_grid.y;		// Total number of tiles, use later for tile_ranges and getHigherMsb for radix sort
+    const dim3 tile_grid(divRoundUp(W, BLOCK_X), divRoundUp(H, BLOCK_Y), 1);
+    const int  num_tiles = tile_grid.x * tile_grid.y;
+    const int  num_pixels = W * H;
 
-	// Dynamically resize geometry auxiliary buffers
-	size_t chunk_size = required<GeometryState>(num_triangles);	//calculates how many bytes needed to store all geometry fields for num_triangles
-	char* chunkptr = geometryBuffer(chunk_size);
-	GeometryState geomState = GeometryState::fromChunk(chunkptr, num_triangles);
+    // ---- GeometryState
+    const std::size_t geom_chunk_size = required<GeometryState>(num_triangles);
+    char* geom_chunkptr = geometryBuffer(geom_chunk_size);
+    GeometryState geom = GeometryState::fromChunk(geom_chunkptr, num_triangles);
 
-	if (radii == nullptr)
-	{
-		radii = geomState.internal_radii;
-	}
+    if (radii == nullptr) {
+        radii = geom.internal_radii;
+    }
 
-	// Dynamically resize image-based auxiliary buffers
-	size_t img_chunk_size = required<ImageState>(W * H);	// for per-pixel data, each needding a uint2 range entry and an int n_contrib entry
-	char* img_chunkptr = imageBuffer(img_chunk_size);
-	ImageState imgState = ImageState::fromChunk(img_chunkptr, W * H);
+    // ---- ImageState (asymmetric: per-pixel + per-tile fields)
+    // ImageState::fromChunk takes two sizes so we can't use the
+    // generic `required<T>(P)`; inline the size-probe pass instead.
+    std::size_t img_chunk_size;
+    {
+        char* size_probe = nullptr;
+        ImageState::fromChunk(size_probe, num_pixels, num_tiles);
+        img_chunk_size = (std::size_t)size_probe + 128;  // alignment slack
+    }
+    char* img_chunkptr = imageBuffer(img_chunk_size);
+    ImageState img = ImageState::fromChunk(img_chunkptr, num_pixels, num_tiles);
 
-	// ============================================================
-	// Step 1: Run preprocessing per-triangle (transformation,
-	// bounding, tile coverage)
-	// ============================================================
-	// Calls preprocessTriangles kernel in forward.cu. One thread per triangles - 
-	// transform vertices to camera space, projects to screen, computes bounding box,
-	// determines tile coverage
-	CHECK_CUDA(preprocessTriangles(
-		num_triangles, vertices, faces,
-		viewmatrix, nullptr, intrinsics,
-		W, H,
-		geomState.tiles_touched,
-		geomState.depths,
-		radii,
-		geomState.screen_v0,
-		geomState.screen_v1,
-		geomState.screen_v2,
-		geomState.rect_min,
-		geomState.rect_max
-	), debug)
+    // Zero the per-tile ranges (untouched tiles must read as [0, 0))
+    cudaMemset(img.ranges, 0, num_tiles * sizeof(uint2));
 
-	// ============================================================
-	// Step 2: Compute prefix sum over full list of touched tile
-	// counts by triangles
-	// E.g., [2, 3, 0, 2, 1] -> [2, 5, 5, 7, 8]
-	// ============================================================
-	// Converts per-triangle tile counts into global write offsets for the duplication step
-	CHECK_CUDA(cub::DeviceScan::InclusiveSum(
-		geomState.scanning_space, geomState.scan_size,
-		geomState.tiles_touched, geomState.point_offsets,
-		num_triangles), debug)
+    // ============================================================
+    // 1. Preprocess: project, compute γ/gate, compute tile coverage
+    // ============================================================
+    preprocessTriangles(
+        num_triangles, vertices, faces, opacities, gammas,
+        viewmatrix, intrinsics, W, H,
+        geom.tiles_touched,
+        geom.depths, radii,
+        geom.screen_v0, geom.screen_v1, geom.screen_v2,
+        geom.tile_rects,
+        geom.tri_gamma, geom.tri_gate
+    );
+    if (debug) cudaDeviceSynchronize();
 
-	// Retrieve total number of triangle instances to launch and
-	// resize aux buffers
-	int num_rendered;
-	CHECK_CUDA(cudaMemcpy(&num_rendered,
-		geomState.point_offsets + num_triangles - 1,
-		sizeof(int), cudaMemcpyDeviceToHost), debug);
+    // ============================================================
+    // 2. Prefix-sum tile counts -> per-triangle offsets
+    // ============================================================
+    cub::DeviceScan::InclusiveSum(
+        geom.scanning_space, geom.scan_size,
+        geom.tiles_touched, geom.point_offsets,
+        num_triangles);
+    if (debug) cudaDeviceSynchronize();
 
-	if (num_rendered == 0)
-		return 0;
+    // Copy the last point_offset back to the host to learn the total
+    // number of (tile, triangle) instances we need to sort.
+    int num_rendered = 0;
+    cudaMemcpy(&num_rendered,
+               geom.point_offsets + num_triangles - 1,
+               sizeof(int), cudaMemcpyDeviceToHost);
 
-	// ============================================================
-	// Step 3: For each instance to be rendered, produce adequate
-	// [ tile | depth ] key and corresponding duplicated triangle
-	// indices to be sorted
-	// ============================================================
-	// Calls duplicateWithKeys to create the unsorted key-value pairs
-	size_t binning_chunk_size = required<BinningState>(num_rendered);
-	char* binning_chunkptr = binningBuffer(binning_chunk_size);
-	BinningState binningState = BinningState::fromChunk(binning_chunkptr, num_rendered);
+    if (num_rendered == 0) {
+        // Nothing to render — clear the output to background and bail.
+        // (We could memset out_color to bg_color but that's per-channel;
+        // simpler to zero T and then it's the caller's job.)
+        cudaMemset(out_color, 0, sizeof(float) * 3 * num_pixels);
+        cudaMemset(final_T, 0, sizeof(float) * num_pixels);
+        cudaMemset(n_contrib, 0, sizeof(int) * num_pixels);
+        return 0;
+    }
 
-	duplicateWithKeys<<<(num_triangles + 255) / 256, 256>>>(
-		num_triangles,
-		geomState.depths,
-		geomState.point_offsets,
-		geomState.rect_min,
-		geomState.rect_max,
-		binningState.point_list_keys_unsorted,
-		binningState.point_list_unsorted,
-		radii,
-		tile_grid);
-	CHECK_CUDA(, debug)
+    // ============================================================
+    // 3. BinningState (now we know num_rendered)
+    // ============================================================
+    const std::size_t binning_chunk_size = required<BinningState>(num_rendered);
+    char* binning_chunkptr = binningBuffer(binning_chunk_size);
+    BinningState bin = BinningState::fromChunk(binning_chunkptr, num_rendered);
 
-	// ============================================================
-	// Step 4: Run CUB radix Sort to sort by tile then depth complete list of (duplicated) triangle indices
-	// by keys
-	// ============================================================
-	int bit = getHigherMsb(num_tiles);
+    // ============================================================
+    // 4. Duplicate triangle indices once per tile they cover
+    // ============================================================
+    duplicateWithKeysCUDA<<<divRoundUp(num_triangles, 256), 256>>>(
+        num_triangles,
+        geom.depths,
+        geom.point_offsets,
+        geom.tile_rects,
+        radii,
+        bin.point_list_keys_unsorted,
+        bin.point_list_unsorted,
+        tile_grid.x);
+    if (debug) cudaDeviceSynchronize();
 
-	CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
-		binningState.list_sorting_space,
-		binningState.sorting_size,
-		binningState.point_list_keys_unsorted, binningState.point_list_keys,
-		binningState.point_list_unsorted, binningState.point_list,
-		num_rendered, 0, 32 + bit), debug)
+    // ============================================================
+    // 5. Radix sort by (tile_id, depth) — high bits = tile, low = depth
+    // ============================================================
+    const int sort_end_bit = 32 + (int)getHigherMsb((uint32_t)num_tiles);
+    cub::DeviceRadixSort::SortPairs(
+        bin.list_sorting_space, bin.sorting_size,
+        bin.point_list_keys_unsorted, bin.point_list_keys,
+        bin.point_list_unsorted,      bin.point_list,
+        num_rendered, 0, sort_end_bit);
+    if (debug) cudaDeviceSynchronize();
 
-	// ============================================================
-	// Step 5: Identify start and end of per-tile workloads in
-	// sorted list
-	// ============================================================
-	CHECK_CUDA(cudaMemset(imgState.ranges, 0, num_tiles * sizeof(uint2)), debug);
+    // ============================================================
+    // 6. Identify per-tile [start, end) in the sorted list
+    // ============================================================
+    identifyTileRangesCUDA<<<divRoundUp(num_rendered, 256), 256>>>(
+        num_rendered,
+        bin.point_list_keys,
+        img.ranges);
+    if (debug) cudaDeviceSynchronize();
 
-	if (num_rendered > 0)
-		identifyTileRanges<<<(num_rendered + 255) / 256, 256>>>(
-			num_rendered,
-			binningState.point_list_keys,
-			imgState.ranges);
-	CHECK_CUDA(, debug)
+    // ============================================================
+    // 7. Render
+    // ============================================================
+    renderTriangles(
+        W, H,
+        viewmatrix, inv_viewmatrix, intrinsics,
+        vertices, faces, harmonics, opacities,
+        geom.tri_gamma, geom.tri_gate,
+        d_sh,
+        bin.point_list,
+        img.ranges,
+        bg_color,
+        out_color, final_T, n_contrib
+    );
+    if (debug) cudaDeviceSynchronize();
 
-	// ============================================================
-	// Step 6: Let each tile blend its range of triangles
-	// independently in parallel via ray-triangle intersection
-	// ============================================================
-	// Calls renderTriangles kernel in forward.cu. One block per tile, one
-	// thread per pixel. Each thread casts a ray and tests it against the tile's
-	// triangles front-to-back using Moller-Trumbore - ray-triangle intersection 
-	// with 3D window function.
-	CHECK_CUDA(renderTriangles(
-		W, H,
-		viewmatrix, inv_viewmatrix, intrinsics,
-		vertices, faces, harmonics, opacities,
-		d_sh, sigma,
-		binningState.point_list,
-		imgState.ranges,
-		bg_color,
-		out_color,
-		imgState.n_contrib
-	), debug)
-
-	return num_rendered;
+    return num_rendered;
 }
 
 
 // ============================================================
-// Backward pass: produce necessary gradients for optimization,
-// corresponding to forward render pass
+// Backward orchestrator
 // ============================================================
-
+//
+// The autograd Function passes back the saved scratch buffers from the
+// forward pass. We reconstruct the State structs with `fromChunk` (this
+// just refills the pointers; nothing is reallocated) and then call the
+// backward render kernel.
+//
+// The caller is expected to have zero-initialised dL_d* output buffers.
+//
 void TriangleRaysplat::backward(
-	int num_vertices,
-	int num_triangles,
-	const float* vertices,
-	const int* faces,
-	const float* harmonics,
-	const float* opacities,
-	int d_sh,
-	float sigma,
-	const float* viewmatrix,
-	const float* inv_viewmatrix,
-	const float* intrinsics,
-	const float* bg_color,
-	int W, int H,
-	const int* radii,
-	char* geom_buffer,
-	char* binning_buffer,
-	char* img_buffer,
-	const float* out_color,
-	const float* dL_dout_color,
-	float* dL_dvertices,
-	float* dL_dharmonics,
-	float* dL_dopacities,
-	bool debug)
+    int num_vertices,
+    int num_triangles,
+    int num_rendered,
+    const float* vertices,
+    const int*   faces,
+    const float* harmonics,
+    const float* opacities,
+    const float* gammas,
+    int   d_sh,
+    const float* viewmatrix,
+    const float* inv_viewmatrix,
+    const float* intrinsics,
+    const float* bg_color,
+    int W, int H,
+    char* geom_buffer,
+    char* binning_buffer,
+    char* img_buffer,
+    const float* out_color,
+    const float* final_T,
+    const int*   n_contrib,
+    const float* dL_dout_color,
+    float* dL_dvertices,
+    float* dL_dharmonics,
+    float* dL_dopacities,
+    float* dL_dgammas,
+    bool   debug)
 {
-	// Reconstruct states from stored buffers
-	GeometryState geomState = GeometryState::fromChunk(geom_buffer, num_triangles);
-	// We need num_rendered for BinningState — get it from the last prefix sum entry
-	int num_rendered;
-	cudaMemcpy(&num_rendered, geomState.point_offsets + num_triangles - 1,
-		sizeof(int), cudaMemcpyDeviceToHost);
-	BinningState binningState = BinningState::fromChunk(binning_buffer, num_rendered);
-	ImageState imgState = ImageState::fromChunk(img_buffer, W * H);
+    const dim3 tile_grid(divRoundUp(W, BLOCK_X), divRoundUp(H, BLOCK_Y), 1);
+    const int  num_tiles = tile_grid.x * tile_grid.y;
+    const int  num_pixels = W * H;
 
-	if (radii == nullptr)
-	{
-		radii = geomState.internal_radii;
-	}
+    // Reconstruct State views over the saved scratch buffers
+    GeometryState geom = GeometryState::fromChunk(geom_buffer,    num_triangles);
+    BinningState  bin  = BinningState ::fromChunk(binning_buffer, num_rendered);
+    ImageState    img  = ImageState   ::fromChunk(img_buffer,     num_pixels, num_tiles);
 
-	const dim3 tile_grid((W + BLOCK_X - 1) / BLOCK_X, (H + BLOCK_Y - 1) / BLOCK_Y, 1);
-	const dim3 block(BLOCK_X, BLOCK_Y, 1);
-
-	// Zero output gradients
-	cudaMemset(dL_dvertices, 0, num_vertices * 3 * sizeof(float));
-	cudaMemset(dL_dharmonics, 0, num_vertices * 3 * d_sh * sizeof(float));
-	cudaMemset(dL_dopacities, 0, num_vertices * sizeof(float));
-
-	// Compute loss gradients w.r.t. vertex positions, SH coefficients,
-	// and opacities from per-pixel loss gradients via ray-triangle
-	// intersection backward
-	CHECK_CUDA(renderTrianglesBackward(
-		W, H,
-		viewmatrix, inv_viewmatrix, intrinsics,
-		vertices, faces, harmonics, opacities,
-		d_sh, sigma,
-		binningState.point_list,
-		imgState.ranges,
-		bg_color,
-		out_color,
-		imgState.n_contrib,
-		dL_dout_color,
-		dL_dvertices, dL_dharmonics, dL_dopacities
-	), debug)
+    renderTrianglesBackward(
+        W, H,
+        viewmatrix, inv_viewmatrix, intrinsics,
+        vertices, faces, harmonics, opacities,
+        geom.tri_gamma, geom.tri_gate,
+        d_sh,
+        bin.point_list,
+        img.ranges,
+        bg_color,
+        out_color, final_T, n_contrib,
+        dL_dout_color,
+        dL_dvertices, dL_dharmonics, dL_dopacities, dL_dgammas
+    );
+    if (debug) cudaDeviceSynchronize();
 }
